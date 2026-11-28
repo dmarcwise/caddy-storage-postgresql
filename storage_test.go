@@ -3,6 +3,7 @@ package caddypostgresql
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"testing"
@@ -11,17 +12,48 @@ import (
 	"cirello.io/pglock"
 	"github.com/caddyserver/caddy/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
 )
+
+var testDsn string
+
+func TestMain(m *testing.M) {
+	os.Exit(runTests(m))
+}
+
+// Start a PostgreSQL container, run the tests against it, then remove it
+func runTests(m *testing.M) int {
+	ctx := context.Background()
+
+	container, err := postgres.Run(ctx, "postgres:18",
+		postgres.WithDatabase("caddy_tests"),
+		postgres.BasicWaitStrategies(),
+	)
+	defer func() {
+		if err := testcontainers.TerminateContainer(container); err != nil {
+			fmt.Fprintf(os.Stderr, "could not stop PostgreSQL container: %v\n", err)
+		}
+	}()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "could not start PostgreSQL container: %v\n", err)
+		return 1
+	}
+
+	testDsn, err = container.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "could not get PostgreSQL connection string: %v\n", err)
+		return 1
+	}
+
+	return m.Run()
+}
 
 func createStorage(t *testing.T) *PostgresStorage {
 	t.Helper()
 
 	s := NewPostgresStorage()
-
-	s.Dsn = os.Getenv("TESTS_CONNECTION_STRING")
-	if s.Dsn == "" {
-		s.Dsn = "postgres://postgres:@localhost:5432/caddy_tests?sslmode=disable"
-	}
+	s.Dsn = testDsn
 
 	ctx, _ := caddy.NewContext(caddy.Context{Context: context.Background()})
 	if err := s.Provision(ctx); err != nil {
