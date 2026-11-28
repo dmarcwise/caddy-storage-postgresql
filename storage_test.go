@@ -158,6 +158,105 @@ func Test_Lock_ContextCanceled(t *testing.T) {
 	}
 }
 
+func Test_TryLock_HeldInSameProcess(t *testing.T) {
+	s := createStorage(t)
+	ctx := t.Context()
+	name := t.Name()
+
+	err := s.Lock(ctx, name)
+	assert.NoErrorf(t, err, "lock failed")
+
+	ok, err := s.TryLock(ctx, name)
+	assert.NoError(t, err)
+	assert.False(t, ok, "expected TryLock to fail while the lock is held")
+
+	err = s.Unlock(ctx, name)
+	assert.NoErrorf(t, err, "unlock failed")
+
+	ok, err = s.TryLock(ctx, name)
+	assert.NoError(t, err)
+	assert.True(t, ok, "expected TryLock to succeed after unlock")
+
+	err = s.Unlock(ctx, name)
+	assert.NoErrorf(t, err, "unlock after TryLock failed")
+}
+
+func Test_TryLock_WaitsForOtherInstance(t *testing.T) {
+	s1 := createStorage(t)
+	s2 := createStorage(t)
+	ctx := t.Context()
+	name := t.Name()
+
+	err := s2.Lock(ctx, name)
+	assert.NoErrorf(t, err, "s2 lock failed")
+
+	// The first TryLock on s1 waits for s2 to release the lock
+	type result struct {
+		ok  bool
+		err error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		ok, err := s1.TryLock(ctx, name)
+		resCh <- result{ok, err}
+	}()
+
+	assert.Eventually(t, func() bool {
+		s1.mutex.Lock()
+		defer s1.mutex.Unlock()
+		_, acquiring := s1.tryLocking[name]
+		return acquiring
+	}, 2*time.Second, 10*time.Millisecond, "first TryLock did not start acquiring")
+
+	// A second TryLock on s1 returns right away
+	start := time.Now()
+	ok, err := s1.TryLock(ctx, name)
+	assert.NoError(t, err)
+	assert.False(t, ok, "expected second TryLock to fail while the first one waits")
+	assert.Less(t, time.Since(start), time.Second)
+
+	err = s2.Unlock(ctx, name)
+	assert.NoErrorf(t, err, "s2 unlock failed")
+
+	select {
+	case res := <-resCh:
+		assert.NoError(t, res.err)
+		assert.True(t, res.ok, "expected first TryLock to succeed after s2 unlock")
+	case <-time.After(5 * time.Second):
+		t.Fatal("first TryLock did not acquire the lock after s2 unlock")
+	}
+
+	err = s1.Unlock(ctx, name)
+	assert.NoErrorf(t, err, "s1 unlock failed")
+}
+
+func Test_TryLock_TakesOverStaleLock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for the pglock lease to expire")
+	}
+
+	s := createStorage(t)
+	ctx := t.Context()
+	name := t.Name()
+
+	// Insert a lock row with no heartbeat, like one left by a dead instance
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO caddy_locks (name, record_version_number, owner)
+		VALUES ($1, nextval('caddy_locks_rvn'), 'dead-instance')
+	`, name)
+	assert.NoErrorf(t, err, "inserting stale lock failed")
+
+	wctx, cancel := context.WithTimeout(ctx, pglock.DefaultLeaseDuration+10*time.Second)
+	defer cancel()
+
+	ok, err := s.TryLock(wctx, name)
+	assert.NoError(t, err)
+	assert.True(t, ok, "expected TryLock to take over the stale lock")
+
+	err = s.Unlock(ctx, name)
+	assert.NoErrorf(t, err, "unlock failed")
+}
+
 func Test_Store_Simple(t *testing.T) {
 	s := createStorage(t)
 	ctx := t.Context()

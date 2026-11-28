@@ -27,9 +27,10 @@ type PostgresStorage struct {
 	db     *sql.DB
 	pglock *pglock.Client
 
-	locks  map[string]*pglock.Lock
-	mutex  sync.Mutex // protects locks map
-	closed bool
+	locks      map[string]*pglock.Lock
+	tryLocking map[string]struct{} // names that TryLock is acquiring
+	mutex      sync.Mutex          // protects locks and tryLocking maps
+	closed     bool
 
 	Dsn        string `json:"dsn,omitempty"`
 	DebugLocks bool   `json:"debug_locks,omitempty"`
@@ -50,7 +51,8 @@ func (PostgresStorage) CaddyModule() caddy.ModuleInfo {
 
 func NewPostgresStorage() *PostgresStorage {
 	return &PostgresStorage{
-		locks: make(map[string]*pglock.Lock),
+		locks:      make(map[string]*pglock.Lock),
+		tryLocking: make(map[string]struct{}),
 	}
 }
 
@@ -59,6 +61,9 @@ func (s *PostgresStorage) Provision(ctx caddy.Context) error {
 	s.mutex.Lock()
 	if s.locks == nil {
 		s.locks = make(map[string]*pglock.Lock)
+	}
+	if s.tryLocking == nil {
+		s.tryLocking = make(map[string]struct{})
 	}
 	s.mutex.Unlock()
 
@@ -100,6 +105,9 @@ func (s *PostgresStorage) Provision(ctx caddy.Context) error {
 		s.db,
 		pglock.WithCustomTable("caddy_locks"),
 		pglock.WithOwner(instanceId.String()),
+		// Retry a taken lock every second instead of once per lease, so
+		// waiters get the lock soon after its release
+		pglock.WithPollFrequency(time.Second),
 		pglock.WithLevelLogger(pglockLogger{isEnabled: s.DebugLocks, logger: s.logger}),
 	)
 
@@ -189,6 +197,54 @@ func (s *PostgresStorage) Lock(ctx context.Context, name string) error {
 
 	s.mutex.Unlock()
 
+	return s.acquire(ctx, name)
+}
+
+// TryLock returns false right away if another goroutine in this process holds
+// the lock or is acquiring it through TryLock. Otherwise it waits for the lock
+// like Lock, so it can take over locks left behind by dead instances.
+//
+// Certmagic uses TryLock for ARI updates, where each TLS handshake can start
+// an update of the same certificate.
+func (s *PostgresStorage) TryLock(ctx context.Context, name string) (bool, error) {
+	s.logger.Debug("trying to acquire lock", zap.String("name", name))
+
+	s.mutex.Lock()
+
+	if s.closed {
+		s.logger.Debug("storage is closed, cannot acquire lock", zap.String("name", name))
+		s.mutex.Unlock()
+		return false, fmt.Errorf("storage is being cleaned up/has been cleaned up, cannot acquire new locks")
+	}
+
+	_, held := s.locks[name]
+	_, acquiring := s.tryLocking[name]
+	if held || acquiring {
+		s.mutex.Unlock()
+		s.logger.Debug("lock is already taken in this process", zap.String("name", name))
+		return false, nil
+	}
+
+	s.tryLocking[name] = struct{}{}
+	s.mutex.Unlock()
+
+	// Remove the name only after acquire has stored the lock, so another
+	// TryLock call always finds it in one of the two maps
+	defer func() {
+		s.mutex.Lock()
+		delete(s.tryLocking, name)
+		s.mutex.Unlock()
+	}()
+
+	if err := s.acquire(ctx, name); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// acquire waits for the pglock lock and records it for Unlock.
+func (s *PostgresStorage) acquire(ctx context.Context, name string) error {
 	lock, err := s.pglock.AcquireContext(ctx, name)
 
 	if err != nil {
@@ -488,6 +544,7 @@ func (s *PostgresStorage) Cleanup() error {
 var (
 	_ caddy.StorageConverter = (*PostgresStorage)(nil)
 	_ certmagic.Storage      = (*PostgresStorage)(nil)
+	_ certmagic.TryLocker    = (*PostgresStorage)(nil)
 	_ caddy.Provisioner      = (*PostgresStorage)(nil)
 	_ caddyfile.Unmarshaler  = (*PostgresStorage)(nil)
 	_ caddy.CleanerUpper     = (*PostgresStorage)(nil)
