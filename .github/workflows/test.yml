@@ -91,11 +91,12 @@ jobs:
           test -f caddy.log && cat caddy.log || echo "No caddy.log found"
           echo "::endgroup::"
           
-          FILTERED=$(grep -Ei "(level=error|ERROR|panic:|fatal:)" caddy.log \
-             | grep -v "TLS handshake error" || true)
+          # Match on the log level, because debug messages can contain "error"
+          FILTERED=$(grep -E '"level":"(error|panic|fatal)"|^panic:|^fatal error:' caddy.log || true)
 
           if [ -n "$FILTERED" ]; then
-            echo "Errors found in Caddy logs."
+            echo "Errors found in Caddy logs:"
+            echo "$FILTERED"
             exit 1
           fi
       - name: Export Caddy storage to tar
